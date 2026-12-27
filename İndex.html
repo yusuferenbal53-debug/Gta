@@ -1,0 +1,544 @@
+"""NEON LIMAN - Blender 4.2+ icin acik sehir oyunu.
+Scripting sekmesi > New > yapistir > Run Script (Alt+P)
+W/S: ileri-geri  A/D: don  SHIFT: kos  F: arabaya bin/in  ESC: cik
+"""
+import bpy, bmesh, math, random, time
+import numpy as np
+from mathutils import Vector, Quaternion, noise
+
+random.seed(7)
+S = 40      # blok araligi
+N = 3       # sehir yaricapi (blok)
+TAU = math.tau
+
+# ---------------- temizlik ----------------
+if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+    bpy.ops.object.mode_set(mode='OBJECT')
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+
+def link(o):
+    bpy.context.scene.collection.objects.link(o)
+    return o
+
+# ---------------- PBR malzemeler ----------------
+def mat(name, color, rough=0.5, metal=0.0, coat=0.0, emit=0.0):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    b = m.node_tree.nodes["Principled BSDF"]
+    b.inputs["Base Color"].default_value = (*color, 1)
+    b.inputs["Roughness"].default_value = rough
+    b.inputs["Metallic"].default_value = metal
+    b.inputs["Coat Weight"].default_value = coat
+    if emit:
+        b.inputs["Emission Color"].default_value = (*color, 1)
+        b.inputs["Emission Strength"].default_value = emit
+    return m
+
+def node(m, kind, **inputs):
+    n = m.node_tree.nodes.new(kind)
+    for k, v in inputs.items():
+        n.inputs[k].default_value = v
+    return n
+
+def bsdf(m):
+    return m.node_tree.nodes["Principled BSDF"]
+
+def add_bump(m, scale, strength):
+    L = m.node_tree.links
+    geo = node(m, "ShaderNodeNewGeometry")
+    tex = node(m, "ShaderNodeTexNoise", Scale=scale, Detail=8)
+    bump = node(m, "ShaderNodeBump", Strength=strength, Distance=0.3)
+    L.new(geo.outputs["Position"], tex.inputs["Vector"])
+    L.new(tex.outputs["Fac"], bump.inputs["Height"])
+    L.new(bump.outputs["Normal"], bsdf(m).inputs["Normal"])
+
+def asphalt():
+    """Gercek normal map resmi uretir."""
+    n = 256
+    h = np.random.default_rng(3).random((n, n))
+    h = (h + np.roll(h, 1, 0) + np.roll(h, 1, 1)) / 3
+    dx = (np.roll(h, -1, 1) - h) * 2.5
+    dy = (np.roll(h, -1, 0) - h) * 2.5
+    v = np.dstack((-dx, -dy, np.ones_like(h)))
+    v /= np.linalg.norm(v, axis=2, keepdims=True)
+    rgba = np.dstack((v * 0.5 + 0.5, np.ones_like(h))).astype(np.float32)
+    img = bpy.data.images.new("asfalt_normal", n, n)
+    img.colorspace_settings.name = 'Non-Color'
+    img.pixels.foreach_set(rgba.ravel())
+    img.pack()
+    m = mat("asfalt", (0.025, 0.025, 0.03), 0.22)
+    L = m.node_tree.links
+    uv = node(m, "ShaderNodeUVMap")
+    mp = node(m, "ShaderNodeMapping", Scale=(3, 100, 1))
+    t = node(m, "ShaderNodeTexImage"); t.image = img
+    nm = node(m, "ShaderNodeNormalMap", Strength=0.6)
+    L.new(uv.outputs[0], mp.inputs[0])
+    L.new(mp.outputs[0], t.inputs[0])
+    L.new(t.outputs[0], nm.inputs["Color"])
+    L.new(nm.outputs[0], bsdf(m).inputs["Normal"])
+    return m
+
+def facade(name, wall):
+    m = mat(name, wall, 0.7)
+    L = m.node_tree.links
+    geo = node(m, "ShaderNodeNewGeometry")
+    sep = node(m, "ShaderNodeSeparateXYZ")
+    add = node(m, "ShaderNodeMath")
+    com = node(m, "ShaderNodeCombineXYZ")
+    br = node(m, "ShaderNodeTexBrick", Scale=1.0)
+    br.offset = 0
+    br.inputs["Brick Width"].default_value = 2.4
+    br.inputs["Row Height"].default_value = 3.0
+    br.inputs["Mortar Size"].default_value = 0.45
+    br.inputs["Color1"].default_value = (0.02, 0.05, 0.09, 1)
+    br.inputs["Color2"].default_value = (0.08, 0.12, 0.16, 1)
+    br.inputs["Mortar"].default_value = (*wall, 1)
+    L.new(geo.outputs["Position"], sep.inputs[0])
+    L.new(sep.outputs["X"], add.inputs[0])
+    L.new(sep.outputs["Y"], add.inputs[1])
+    L.new(add.outputs[0], com.inputs["X"])
+    L.new(sep.outputs["Z"], com.inputs["Y"])
+    L.new(com.outputs[0], br.inputs["Vector"])
+    L.new(br.outputs["Color"], bsdf(m).inputs["Base Color"])
+    for sock, a, b in (("Roughness", 0.08, 0.8), ("Metallic", 0.8, 0.0)):
+        r = node(m, "ShaderNodeMapRange")
+        r.inputs["To Min"].default_value = a
+        r.inputs["To Max"].default_value = b
+        L.new(br.outputs["Fac"], r.inputs["Value"])
+        L.new(r.outputs[0], bsdf(m).inputs[sock])
+    bump = node(m, "ShaderNodeBump", Strength=0.6, Distance=0.2)
+    L.new(br.outputs["Fac"], bump.inputs["Height"])
+    L.new(bump.outputs[0], bsdf(m).inputs["Normal"])
+    return m
+
+# ---------------- mesh yardimcilari ----------------
+def mesh_obj(name, verts, faces, m=None, smooth=True):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    bm = bmesh.new(); bm.from_mesh(me)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(me); bm.free()
+    if smooth:
+        for p in me.polygons:
+            p.use_smooth = True
+    if m:
+        me.materials.append(m)
+    return link(bpy.data.objects.new(name, me))
+
+def box(x, y, z, sx, sy, sz, m, bevel=0.3):
+    v = [(i*sx/2, j*sy/2, k*sz/2) for i in (-1,1) for j in (-1,1) for k in (-1,1)]
+    f = [(0,1,3,2),(4,6,7,5),(0,4,5,1),(2,3,7,6),(0,2,6,4),(1,5,7,3)]
+    o = mesh_obj("kutu", v, f, m, False)
+    o.location = (x, y, z)
+    if bevel:
+        o.modifiers.new("b", 'BEVEL').width = bevel
+    return o
+
+# ---------------- arazi: procedural noise + displacement ----------------
+def terrain():
+    n, size = 220, 1600
+    verts, faces = [], []
+    for j in range(n+1):
+        for i in range(n+1):
+            x, y = (i/n-.5)*size, (j/n-.5)*size
+            t = min(1, max(0, (max(abs(x), abs(y))-170)/230))
+            k = noise.fractal(Vector((x*.005, y*.005, .3)), 1.0, 2.0, 7)
+            h = t*t*(3-2*t) * (max(0, k+.35)**1.4*110)
+            verts.append((x, y, h-.15))
+    for j in range(n):
+        for i in range(n):
+            a = j*(n+1)+i
+            faces.append((a, a+1, a+n+2, a+n+1))
+    m = mat("arazi", (.1,.2,.05), .9)
+    L = m.node_tree.links
+    geo = node(m, "ShaderNodeNewGeometry")
+    sep = node(m, "ShaderNodeSeparateXYZ")
+    mr = node(m, "ShaderNodeMapRange")
+    mr.inputs["From Max"].default_value = 110
+    ramp = node(m, "ShaderNodeValToRGB")
+    e = ramp.color_ramp.elements
+    e[0].color = (.05,.13,.02,1); e[1].position = .85; e[1].color = (.85,.87,.9,1)
+    for pos, col in ((.25,(.12,.17,.04,1)), (.45,(.14,.11,.08,1)), (.7,(.2,.18,.16,1))):
+        e.new(pos).color = col
+    L.new(geo.outputs["Position"], sep.inputs[0])
+    L.new(sep.outputs["Z"], mr.inputs["Value"])
+    L.new(mr.outputs[0], ramp.inputs[0])
+    L.new(ramp.outputs[0], bsdf(m).inputs["Base Color"])
+    add_bump(m, .15, 1.0)
+    mesh_obj("arazi", verts, faces, m)
+
+# ---------------- sehir ----------------
+walls = []   # carpisma kutulari
+
+def city():
+    road = asphalt()
+    side = mat("kaldirim", (.25,.24,.22), .8); add_bump(side, 3, .4)
+    line = mat("serit", (.9,.7,.1), .4)
+    fac = [facade("bina%d" % i, c) for i, c in enumerate(
+        [(.35,.3,.25), (.12,.13,.15), (.4,.15,.08), (.55,.55,.52)])]
+    E = N*S + 8
+    for i in range(-N, N+1):
+        for a, z in ((0, .02), (1, .025)):
+            w = 5
+            v = [(i*S-w,-E,z), (i*S+w,-E,z), (i*S+w,E,z), (i*S-w,E,z)]
+            if a:
+                v = [(y, x, zz) for x, y, zz in v]
+            o = mesh_obj("yol", v, [(0,1,2,3)], road, False)
+            uv = o.data.uv_layers.new()
+            for k, c in enumerate(((0,0),(1,0),(1,1),(0,1))):
+                uv.data[k].uv = c
+        for y in range(-E, E, 6):
+            if abs((y+S//2) % S - S//2) > 6:
+                box(i*S, y, .04, .18, 3, .02, line, 0)
+                box(y, i*S, .045, 3, .18, .02, line, 0)
+    for i in range(-N, N):
+        for j in range(-N, N):
+            cx, cy = i*S+S/2, j*S+S/2
+            box(cx, cy, .08, 29, 29, .16, side, .08)
+            w, d = random.uniform(14,22), random.uniform(14,22)
+            h = random.uniform(10, 45 if abs(i)+abs(j) < 4 else 22)
+            m = random.choice(fac)
+            box(cx, cy, h/2, w, d, h, m)
+            box(cx, cy, h+1, w*.6, d*.6, 2, m)
+            walls.append((cx-w/2, cx+w/2, cy-d/2, cy+d/2))
+
+# ---------------- araba (loft + subdivision) ----------------
+def loft(name, stations, m, n=16):
+    v, f = [], []
+    for y, w, lo, hi in stations:
+        for k in range(n):
+            a = k/n*TAU
+            c, s = math.cos(a), math.sin(a)
+            v.append((math.copysign(abs(c)**.5, c)*w, y,
+                      (lo+hi)/2 + math.copysign(abs(s)**.5, s)*(hi-lo)/2))
+    for r in range(len(stations)-1):
+        for k in range(n):
+            a, b = r*n+k, r*n+(k+1) % n
+            f.append((a, b, b+n, a+n))
+    f.append(tuple(range(n)))
+    f.append(tuple(range(len(v)-n, len(v))))
+    o = mesh_obj(name, v, f, m)
+    s = o.modifiers.new("s", 'SUBSURF'); s.levels = s.render_levels = 2
+    return o
+
+def torus(R, r, m, n=32, k=10):
+    v, f = [], []
+    for i in range(n):
+        a = i/n*TAU
+        for j in range(k):
+            b = j/k*TAU
+            q = R + r*math.cos(b)
+            v.append((r*math.sin(b), q*math.cos(a), q*math.sin(a)))
+    for i in range(n):
+        for j in range(k):
+            f.append((i*k+j, ((i+1)%n)*k+j, ((i+1)%n)*k+(j+1)%k, i*k+(j+1)%k))
+    return mesh_obj("torus", v, f, m)
+
+def car(color):
+    root = link(bpy.data.objects.new("araba", None))
+    paint = mat("boya", color, .18, .8, 1.0)
+    glass = mat("cam", (.01,.02,.03), .02, .9)
+    tire = mat("lastik", (.01,.01,.01), .85)
+    chrome = mat("krom", (.8,.8,.82), .12, 1)
+    parts = [
+        loft("govde", [(-2.25,.7,.45,.8),(-1.9,.92,.32,1.0),(-.9,.96,.28,1.0),
+                       (.8,.96,.28,.96),(1.8,.9,.32,.82),(2.25,.66,.42,.66)], paint),
+        loft("kabin", [(-1.55,.66,.88,1.02),(-.9,.76,.88,1.46),
+                       (.15,.76,.88,1.5),(1.15,.68,.86,.98)], glass),
+        loft("tavan", [(-.95,.6,1.4,1.5),(-.4,.66,1.44,1.56),(.2,.6,1.4,1.52)], paint)]
+    for x in (-.55, .55):
+        for y, c, e in ((2.2,(1,.95,.8),8), (-2.22,(1,.02,.01),4)):
+            parts.append(box(x, y, .66, .34, .12, .13, mat("far", c, .2, 0, 0, e), .05))
+    wheels = []
+    for x in (-.94, .94):
+        for y in (-1.4, 1.4):
+            w = link(bpy.data.objects.new("teker", None))
+            w.location = (x, y, .39)
+            bits = [torus(.27, .12, tire), torus(.17, .03, chrome)]
+            for a in range(3):
+                s = box(0, 0, 0, .06, .34, .05, chrome, .02)
+                s.rotation_euler.x = a*TAU/6
+                bits.append(s)
+            for b in bits:
+                b.parent = w
+            parts.append(w); wheels.append(w)
+    for p in parts:
+        p.parent = root
+    return root, wheels
+
+# ---------------- insan: yumusak mesh + iskelet ----------------
+BONES = {  # ad: (bas, uc, yaricap, ust kemik, malzeme)
+    "govde": ((0,0,.95),(0,0,1.45),.17,None,1),
+    "kafa":  ((0,0,1.58),(0,.01,1.74),.12,"govde",0),
+    "boyun": ((0,0,1.45),(0,0,1.58),.06,"govde",0),
+}
+for s, x in (("L",-1), ("R",1)):
+    BONES.update({
+        "kol"+s:   ((x*.22,0,1.42),(x*.30,0,1.12),.065,"govde",1),
+        "onkol"+s: ((x*.30,0,1.12),(x*.34,.02,.82),.048,"kol"+s,0),
+        "but"+s:   ((x*.10,0,.95),(x*.11,0,.52),.095,"govde",2),
+        "bacak"+s: ((x*.11,0,.52),(x*.11,0,.09),.07,"but"+s,2),
+        "ayak"+s:  ((x*.11,0,.07),(x*.11,.17,.05),.06,"bacak"+s,3)})
+
+def seg_dist(p, a, b):
+    ab = b-a
+    t = max(0, min(1, (p-a).dot(ab)/ab.length_squared))
+    return (p - (a+ab*t)).length
+
+def human_base():
+    bm = bmesh.new()
+    for name, (a, b, r, _, _) in BONES.items():
+        a, b = Vector(a), Vector(b)
+        for i in range(9):
+            t = i/8
+            ret = bmesh.ops.create_icosphere(bm, subdivisions=2, radius=r*(1.08-.2*t))
+            bmesh.ops.translate(bm, verts=ret["verts"], vec=a.lerp(b, t))
+    me = bpy.data.meshes.new("ham"); bm.to_mesh(me); bm.free()
+    tmp = link(bpy.data.objects.new("ham", me))
+    r = tmp.modifiers.new("r", 'REMESH'); r.mode = 'VOXEL'; r.voxel_size = .025
+    t = tmp.modifiers.new("s", 'SMOOTH'); t.iterations = 4; t.factor = .6
+    dg = bpy.context.evaluated_depsgraph_get()
+    out = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg))
+    bpy.data.objects.remove(tmp)
+    for p in out.polygons:
+        p.use_smooth = True
+    return out
+
+def human(base, shirt):
+    arm = bpy.data.armatures.new("iskelet")
+    rig = link(bpy.data.objects.new("insan", arm))
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.mode_set(mode='EDIT')
+    for name, (a, b, r, par, _) in BONES.items():
+        e = arm.edit_bones.new(name); e.head, e.tail = a, b
+    for name, val in BONES.items():
+        if val[3]:
+            arm.edit_bones[name].parent = arm.edit_bones[val[3]]
+    bpy.ops.object.mode_set(mode='OBJECT')
+    me = base.copy(); me.materials.clear()
+    for c, ro in (((.55,.3,.2),.55), (shirt,.8), ((.03,.05,.12),.85), ((.02,.015,.01),.35)):
+        me.materials.append(mat("insan", c, ro))
+    body = link(bpy.data.objects.new("beden", me))
+    groups = {k: body.vertex_groups.new(name=k) for k in BONES}
+    segs = [(k, Vector(v[0]), Vector(v[1]), v[2]) for k, v in BONES.items()]
+    near = []
+    for v in me.vertices:
+        d = sorted((max(.05, seg_dist(v.co, a, b)/r), k) for k, a, b, r in segs)[:2]
+        w = [x**-6 for x, _ in d]
+        for (_, k), wi in zip(d, w):
+            groups[k].add([v.index], wi/sum(w), 'REPLACE')
+        near.append(d[0][1])
+    for p in me.polygons:
+        p.material_index = BONES[near[p.vertices[0]]][4]
+    body.parent = rig
+    body.modifiers.new("a", 'ARMATURE').object = rig
+    return rig
+
+def swing(rig, name, ang):
+    pb = rig.pose.bones[name]
+    q = pb.bone.matrix_local.to_quaternion()
+    pb.rotation_mode = 'QUATERNION'
+    pb.rotation_quaternion = q.inverted() @ Quaternion((1,0,0), ang) @ q
+
+def walk(rig, phase, amp):
+    for s, o in (("L",0), ("R",math.pi)):
+        p = phase+o
+        swing(rig, "but"+s, math.sin(p)*.6*amp)
+        swing(rig, "bacak"+s, -max(0, math.cos(p))*.9*amp)
+        swing(rig, "kol"+s, -math.sin(p)*.5*amp)
+        swing(rig, "onkol"+s, .25+.3*amp)
+
+# ---------------- gokyuzu, sis, isik ----------------
+def atmosphere():
+    sc = bpy.context.scene
+    w = bpy.data.worlds.new("gok"); sc.world = w; w.use_nodes = True
+    sky = w.node_tree.nodes.new("ShaderNodeTexSky")
+    for t in ('MULTIPLE_SCATTERING', 'NISHITA'):
+        try:
+            sky.sky_type = t; break
+        except TypeError:
+            pass
+    sky.sun_elevation = math.radians(18); sky.sun_disc = False
+    bg = w.node_tree.nodes["Background"]
+    w.node_tree.links.new(sky.outputs[0], bg.inputs["Color"])
+    bg.inputs["Strength"].default_value = .12
+    sun = bpy.data.lights.new("gunes", 'SUN')
+    sun.energy = 4; sun.color = (1,.82,.62); sun.angle = .01
+    sun.use_shadow = True
+    link(bpy.data.objects.new("gunes", sun)).rotation_euler = (math.radians(65), 0, math.radians(40))
+    m = bpy.data.materials.new("sis"); m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.remove(nt.nodes["Principled BSDF"])
+    co = node(m, "ShaderNodeTexCoord")
+    tx = node(m, "ShaderNodeTexNoise", Scale=7, Detail=4)
+    mr = node(m, "ShaderNodeMapRange")
+    mr.inputs["From Min"].default_value = .5
+    mr.inputs["From Max"].default_value = .72
+    mr.inputs["To Max"].default_value = .035
+    vol = node(m, "ShaderNodeVolumePrincipled")
+    nt.links.new(co.outputs["Object"], tx.inputs["Vector"])
+    nt.links.new(tx.outputs["Fac"], mr.inputs["Value"])
+    nt.links.new(mr.outputs[0], vol.inputs["Density"])
+    nt.links.new(vol.outputs[0], nt.nodes["Material Output"].inputs["Volume"])
+    fog = box(0, 0, 85, 1500, 1500, 40, m, 0)
+    fog.display_type = 'WIRE'
+    for k, v in (("use_raytracing", True), ("use_shadows", True),
+                 ("volumetric_end", 900.0), ("volumetric_tile_size", '8')):
+        if hasattr(sc.eevee, k):
+            setattr(sc.eevee, k, v)
+    for eng in ('BLENDER_EEVEE_NEXT', 'BLENDER_EEVEE'):
+        try:
+            sc.render.engine = eng; break
+        except TypeError:
+            pass
+
+# ---------------- dunyayi kur ----------------
+terrain(); city(); atmosphere()
+base = human_base()
+
+player = human(base, (.6,.03,.03)); player.location = (7, 0, 0)
+peds = []
+for i in range(8):
+    h = human(base, (random.random(), random.random(), random.random()))
+    cx = random.randrange(-2, 2)*S + S/2
+    cy = random.randrange(-2, 2)*S + S/2
+    peds.append([h, cx, cy, random.random()*4])
+
+cars = []   # [kok, tekerler, yapay_zeka]
+r, w = car((.6,.01,.01)); r.location = (2.5, 6, 0); cars.append([r, w, False])
+for i, c in zip((-2,-1,1,2), ((.01,.1,.5),(.7,.5,.02),(.6,.6,.62),(.02,.02,.02))):
+    r, w = car(c); r.location = (i*S+2.5, random.uniform(-100,100), 0)
+    cars.append([r, w, True])
+
+gold = mat("altin", (1,.65,.1), .15, 1, 0, 2)
+coins = []
+for i in range(12):
+    c = torus(.6, .15, gold)
+    c.location = (random.randrange(-N, N+1)*S, random.uniform(-110,110), 1.2)
+    coins.append(c)
+
+cam = link(bpy.data.objects.new("kamera", bpy.data.cameras.new("kamera")))
+cam.data.lens = 30; cam.data.clip_end = 4000
+cam.location = (7, -8, 4); bpy.context.scene.camera = cam
+
+def blocked(x, y, r):
+    if max(abs(x), abs(y)) > N*S+30:
+        return True
+    return any(a-r < x < b+r and c-r < y < d+r for a, b, c, d in walls)
+
+# ---------------- oyun dongusu ----------------
+class NEON_OT_game(bpy.types.Operator):
+    bl_idname = "wm.neonliman"
+    bl_label = "Neon Liman"
+    KEYS = {'W','A','S','D','LEFT_SHIFT'}
+
+    def invoke(self, ctx, event):
+        self.keys, self.car, self.yaw, self.speed = set(), None, 0.0, 0.0
+        self.phase, self.score, self.t = 0.0, 0, time.perf_counter()
+        sp = ctx.area.spaces.active
+        sp.shading.type = 'RENDERED'
+        sp.overlay.show_overlays = False
+        sp.region_3d.view_perspective = 'CAMERA'
+        self.area = ctx.area
+        self.timer = ctx.window_manager.event_timer_add(1/30, window=ctx.window)
+        ctx.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def modal(self, ctx, e):
+        if e.type == 'ESC':
+            ctx.window_manager.event_timer_remove(self.timer)
+            self.area.header_text_set(None)
+            self.area.spaces.active.overlay.show_overlays = True
+            return {'FINISHED'}
+        if e.type in self.KEYS:
+            (self.keys.add if e.value == 'PRESS' else self.keys.discard)(e.type)
+        elif e.type == 'F' and e.value == 'PRESS':
+            self.toggle()
+        elif e.type == 'TIMER':
+            now = time.perf_counter()
+            self.tick(min(.05, now-self.t), now)
+            self.t = now
+        return {'RUNNING_MODAL'}
+
+    def toggle(self):
+        if self.car:
+            o = self.car[0]
+            side = Vector((-math.cos(self.yaw), -math.sin(self.yaw), 0))*2
+            player.location = o.location + side
+            player.hide_viewport = False
+            player.children[0].hide_viewport = False
+            self.car = None
+        else:
+            c = min(cars, key=lambda c: (c[0].location-player.location).length)
+            if (c[0].location-player.location).length > 5:
+                return
+            c[2] = False; self.car = c
+            self.yaw = c[0].rotation_euler.z
+            player.children[0].hide_viewport = True
+        self.speed = 0.0
+
+    def tick(self, dt, now):
+        k = self.keys
+        gas = ('W' in k) - ('S' in k)
+        turn = ('A' in k) - ('D' in k)
+        if self.car:
+            obj = self.car[0]
+            self.speed += gas*14*dt
+            self.speed *= 1 - .6*dt
+            self.speed = max(-8, min(28, self.speed))
+            self.yaw += turn*1.8*dt*max(-1, min(1, self.speed/6))
+        else:
+            obj = player
+            self.speed = gas*(6 if 'LEFT_SHIFT' in k else 2.2)
+            self.yaw += turn*2.8*dt
+        fwd = Vector((-math.sin(self.yaw), math.cos(self.yaw), 0))
+        new = obj.location + fwd*self.speed*dt
+        if blocked(new.x, new.y, 1.6 if self.car else .3):
+            self.speed *= -.3
+        else:
+            obj.location = new
+        obj.rotation_euler.z = self.yaw
+        if self.car:
+            for wh in self.car[1]:
+                wh.rotation_euler.x -= self.speed*dt/.39
+            player.location = obj.location
+        else:
+            self.phase += abs(self.speed)*dt*3.2
+            walk(player, self.phase, min(1.3, abs(self.speed)/2.5))
+        for root, wheels, ai in cars:
+            if ai:
+                root.location.y += 9*dt
+                if root.location.y > N*S:
+                    root.location.y = -N*S
+                for wh in wheels:
+                    wh.rotation_euler.x -= 9*dt/.39
+        for h, cx, cy, off in peds:       # kaldirimda kare yol
+            d = (now*1.4 + off*26) % 104
+            side, u = int(d//26), d % 26 - 13
+            x, y, a = ((u,-13,-math.pi/2), (13,u,0), (-u,13,math.pi/2), (-13,-u,math.pi))[side]
+            h.location = (cx+x, cy+y, .16); h.rotation_euler.z = a
+            walk(h, now*4.5+off, .8)
+        for c in coins:
+            c.rotation_euler.z += 2*dt
+            if not c.hide_viewport and (c.location.xy-obj.location.xy).length < 2.2:
+                c.hide_viewport = True; self.score += 100
+        back, up = (10, 4) if self.car else (5, 2.6)
+        want = obj.location - fwd*back + Vector((0,0,up))
+        cam.location = cam.location.lerp(want, min(1, 6*dt))
+        look = obj.location + Vector((0,0,1.3)) - cam.location
+        cam.rotation_euler = look.to_track_quat('-Z','Y').to_euler()
+        self.area.header_text_set(
+            "NEON LIMAN | Para: $%d | Hiz: %d km/s | F: bin/in  ESC: cik"
+            % (self.score, abs(self.speed)*3.6))
+
+old = getattr(bpy.types, "WM_OT_neonliman", None)
+if old:
+    bpy.utils.unregister_class(old)
+bpy.utils.register_class(NEON_OT_game)
+
+win = bpy.context.window
+area = max((a for a in win.screen.areas if a.type == 'VIEW_3D'), key=lambda a: a.width*a.height)
+region = next(r for r in area.regions if r.type == 'WINDOW')
+with bpy.context.temp_override(window=win, area=area, region=region):
+bpy.ops.wm.neonliman('INVOKE_DEFAULT')
